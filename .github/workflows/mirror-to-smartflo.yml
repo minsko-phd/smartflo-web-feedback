@@ -1,0 +1,88 @@
+name: SmartFLO Web 이슈 미러링
+
+# 공개 피드백 레포에 VOC 이슈가 등록되면, 비공개 메인 레포(minsko-phd/smartflo-web)에
+# 이슈를 미러링(labels 와 함께 REST API 로 생성)한다. 미러된 이슈는 메인 레포의
+# voc-triage.yml 이 자동 분석·라벨링을 이어받는다.
+#
+# 필요 시크릿: SMARTFLO_WEB_PAT (또는 PRIVATE_REPO_PAT)
+#   — minsko-phd/smartflo-web 에 issues:write 권한을 가진 PAT (fine-grained 권장).
+
+on:
+  issues:
+    types: [opened]
+
+jobs:
+  mirror:
+    if: "!contains(github.event.issue.labels.*.name, 'mirrored')"
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+
+    steps:
+      - name: 필수 라벨 생성 (멱등)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh label create "mirrored" --color "bfd4f2" --description "SmartFLO Web 으로 미러링 완료" --repo ${{ github.repository }} 2>/dev/null || true
+          gh label create "resolved" --color "0e8a16" --description "처리 완료"                    --repo ${{ github.repository }} 2>/dev/null || true
+
+      - name: 메인 레포에 이슈 생성 및 미러링 처리
+        uses: actions/github-script@v7
+        env:
+          SMARTFLO_WEB_PAT: ${{ secrets.SMARTFLO_WEB_PAT || secrets.PRIVATE_REPO_PAT }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const pat = process.env.SMARTFLO_WEB_PAT;
+            if (!pat) { core.warning('SMARTFLO_WEB_PAT 미설정 — 미러링 생략'); return; }
+
+            const issue = context.payload.issue;
+            const body = [
+              issue.body || '',
+              '',
+              '---',
+              `> 🔗 원본: ${issue.html_url}`,
+              `> 👤 작성자: ${issue.user.login}`,
+            ].join('\n');
+
+            // 유형 드롭다운에서 버그 여부 추정 (issue form 은 "### ★ 유형" 헤더로 렌더)
+            const typeMatch = issue.body?.match(/###\s*★?\s*유형\s*\n+([^\n]+)/);
+            const isBug = typeMatch?.[1]?.includes('오류') || typeMatch?.[1]?.includes('버그');
+            const extraLabel = isBug ? 'bug' : 'enhancement';
+
+            const res = await fetch('https://api.github.com/repos/minsko-phd/smartflo-web/issues', {
+              method: 'POST',
+              headers: {
+                Authorization: `token ${pat}`,
+                Accept: 'application/vnd.github+json',
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                title: issue.title,
+                body,
+                labels: ['voc', 'needs-triage', extraLabel],
+              }),
+            });
+
+            if (!res.ok) {
+              const err = await res.text();
+              core.setFailed(`메인 레포 이슈 생성 실패 (${res.status}): ${err}`);
+              return;
+            }
+
+            const created = await res.json();
+            core.info(`메인 레포 이슈 생성: #${created.number}`);
+
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              labels: ['mirrored'],
+            });
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              body: `✅ 개발팀에 전달되었습니다. (처리 번호: minsko-phd/smartflo-web#${created.number})\n\n진행 상황은 이 페이지에서 자동으로 업데이트됩니다.`,
+            });
